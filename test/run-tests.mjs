@@ -199,6 +199,13 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   const r4 = await exec([], { dir: fresh() });
   check('data 503 persists: fails after 3 attempts, no body in output', r4.code === 1 && hits.hrv === 3 && /503 on \/hrv-service/.test(r4.out) && !/unavailable/.test(r4.out), r4.out);
   hrvFailures = 0;
+
+  // Connection refused on every attempt: retried, then the network error is thrown.
+  const closed = await listen(() => {});
+  const closedPort = closed.address().port;
+  await new Promise((r) => closed.close(r));
+  const r5 = await exec([], { dir: fresh(), env: { GARMIN_BASE_URL: `http://127.0.0.1:${closedPort}` } });
+  check('connection refused: retried twice, then fails', r5.code === 1 && (r5.out.match(/network error; retrying/g) || []).length === 2 && !r5.out.includes(API_KEY), r5.out);
 }
 
 console.log(failed ? `\n${failed} FAILED` : '\nAll passed');
