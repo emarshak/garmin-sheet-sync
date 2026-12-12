@@ -13,6 +13,7 @@ const SECRET_TOKEN = 'SECRETTOKENZZZ999';
 const API_KEY = 'TESTAPIKEY000';
 
 let mode = 'normal';
+let tokenFailures = 0; // the token endpoint answers 504 this many times before succeeding
 let hits = { hrv: 0, sleep: 0, dailies: 0, form: 0, token: 0 };
 let otherHostGotAuth = null;
 
@@ -36,6 +37,7 @@ const garmin = await listen((req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname.endsWith('/token')) {
     hits.token++;
+    if (tokenFailures > 0) { tokenFailures--; res.writeHead(504); return res.end('gateway timeout'); }
     if (mode === 'badTokenJson') return res.end(`{"x":1,"access_token":${SECRET_TOKEN}}`);
     if (mode === 'redirectToken') { res.writeHead(307, { Location: `http://127.0.0.1:${otherPort}/steal` }); return res.end(); }
     return res.end(SECRET_TOKEN);
@@ -68,7 +70,7 @@ const PREFILL = `http://127.0.0.1:${fPort}/forms/d/e/TESTFORM/viewform?usp=pp_ur
 function exec(args, { dir, ci = true, env: extra = {} } = {}) {
   hits = { hrv: 0, sleep: 0, dailies: 0, form: 0, token: 0 };
   otherHostGotAuth = null;
-  const base = { PATH: process.env.PATH, HOME: dir, TZ: 'America/New_York', GARMIN_SHEET_SYNC_DIR: dir, GARMIN_BASE_URL: `http://127.0.0.1:${gPort}` };
+  const base = { GARMIN_RETRY_DELAY_SCALE: '0.001', PATH: process.env.PATH, HOME: dir, TZ: 'America/New_York', GARMIN_SHEET_SYNC_DIR: dir, GARMIN_BASE_URL: `http://127.0.0.1:${gPort}` };
   const env = ci ? { ...base, GITHUB_ACTIONS: 'true', GARMIN_API_KEY: API_KEY, PREFILL_URL: PREFILL, FIRST_RUN_DAYS: '3', ...extra } : { ...base, ...extra };
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [SCRIPT, ...args], { env });
@@ -174,6 +176,17 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
 {
   const r = await exec(['--dump', '2026-11-01'], { dir: fresh() });
   check('--dump still refused under CI', r.code === 1 && /Actions logs/.test(r.out), r.out);
+}
+
+// 8. A brief 5xx from the token endpoint is retried; a lasting one fails without leaking anything.
+{
+  tokenFailures = 2;
+  const r = await exec([], { dir: fresh() });
+  check('token 504 twice, then OK: sync succeeds after retries', r.code === 0 && hits.token === 3 && /Synced: 3 submitted/.test(r.out) && /returned 504; retrying/.test(r.out), r.out);
+  tokenFailures = 5;
+  const r2 = await exec([], { dir: fresh() });
+  check('token 504 persists: fails after 3 attempts, no body or key in output', r2.code === 1 && hits.token === 3 && /Token exchange failed \(504\)/.test(r2.out) && !/gateway timeout/.test(r2.out) && !r2.out.includes(API_KEY), r2.out);
+  tokenFailures = 0;
 }
 
 console.log(failed ? `\n${failed} FAILED` : '\nAll passed');
