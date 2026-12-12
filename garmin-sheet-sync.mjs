@@ -35,9 +35,9 @@ const DEFAULTS = {
 const TOKEN_PATH = '/personalapitoken-service/personal-api/personal-api-key/token';
 const TIMEOUT_MS = 30_000;
 
-// Garmin's token endpoint occasionally times out or returns a 5xx for a few seconds. Retry those
+// Garmin's endpoints occasionally time out or return a 5xx for a few seconds. Retry those
 // (and network drops) before giving up; a wrong key (401/403) or a redirect fails at once.
-const TOKEN_RETRY_DELAYS_MS = [5_000, 15_000];
+const RETRY_DELAYS_MS = [5_000, 15_000];
 const RETRYABLE_NET_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET']);
 const isTransientNetError = (e) => e?.name === 'TimeoutError' || RETRYABLE_NET_CODES.has(e?.cause?.code);
 
@@ -178,6 +178,31 @@ function loadConfig() {
 // ---------------------------------------------------------------------------
 // Garmin Personal API
 // ---------------------------------------------------------------------------
+// Calls Garmin, retrying 5xx responses, timeouts and connection drops. Returns the last response,
+// so callers handle a 5xx that outlasts the retries. Logs only the label, status and attempt count.
+async function garminFetch(url, options, label) {
+  // Tests shorten the waits through env; it only changes timing, never where requests go.
+  const scale = Number(process.env.GARMIN_RETRY_DELAY_SCALE) || 1;
+  const tries = RETRY_DELAYS_MS.length + 1;
+  for (let attempt = 0; ; attempt++) {
+    const wait = RETRY_DELAYS_MS[attempt];
+    let res;
+    try {
+      // redirect: 'error' keeps the key or token from following a redirect off the checked host.
+      res = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });
+    } catch (e) {
+      if (wait === undefined || !isTransientNetError(e)) throw e;
+      log(`${label}: network error; retrying in ${wait / 1000}s (attempt ${attempt + 2} of ${tries}).`);
+      await pause(wait * scale);
+      continue;
+    }
+    if (res.status < 500 || wait === undefined) return res;
+    await res.body?.cancel();
+    log(`${label} returned ${res.status}; retrying in ${wait / 1000}s (attempt ${attempt + 2} of ${tries}).`);
+    await pause(wait * scale);
+  }
+}
+
 class Garmin {
   constructor(cfg) {
     this.cfg = cfg;
@@ -185,55 +210,32 @@ class Garmin {
   }
 
   async exchange() {
-    // Tests shorten the waits through env; it only changes timing, never where requests go.
-    const scale = Number(process.env.GARMIN_RETRY_DELAY_SCALE) || 1;
-    for (let attempt = 0; ; attempt++) {
-      const wait = TOKEN_RETRY_DELAYS_MS[attempt];
-      let res;
-      try {
-        res = await fetch(this.cfg.baseUrl + TOKEN_PATH, {
-          method: 'POST',
-          headers: { Accept: '*/*', Authorization: `ApiKey ${this.cfg.apiKey}` },
-          redirect: 'error', // never let a redirect carry the key off the checked host
-          signal: AbortSignal.timeout(TIMEOUT_MS),
-        });
-      } catch (e) {
-        if (wait === undefined || !isTransientNetError(e)) throw e;
-        log(`Garmin token exchange: network error; retrying in ${wait / 1000}s (attempt ${attempt + 2} of ${TOKEN_RETRY_DELAYS_MS.length + 1}).`);
-        await pause(wait * scale);
-        continue;
-      }
-      const body = (await res.text()).trim();
-      if (res.status === 401 || res.status === 403) {
-        throw new Error('Garmin rejected the API key: it is wrong, revoked or expired. Create a new one at https://connect.garmin.com/app/settings/personalApiToken');
-      }
-      if (res.status >= 500 && wait !== undefined) {
-        log(`Garmin token exchange returned ${res.status}; retrying in ${wait / 1000}s (attempt ${attempt + 2} of ${TOKEN_RETRY_DELAYS_MS.length + 1}).`);
-        await pause(wait * scale);
-        continue;
-      }
-      if (!res.ok) throw new Error(`Token exchange failed (${res.status})`); // body omitted: it may echo credentials
-      // The endpoint returns the bearer token as the response body.
-      if (body.startsWith('{')) {
-        const json = parseJson(body, 'Token exchange');
-        this.token = json.access_token || json.accessToken;
-      } else {
-        this.token = body;
-      }
-      if (!this.token) throw new Error('Token exchange returned no token');
-      return;
+    const res = await garminFetch(this.cfg.baseUrl + TOKEN_PATH, {
+      method: 'POST',
+      headers: { Accept: '*/*', Authorization: `ApiKey ${this.cfg.apiKey}` },
+    }, 'Garmin token exchange');
+    const body = (await res.text()).trim();
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('Garmin rejected the API key: it is wrong, revoked or expired. Create a new one at https://connect.garmin.com/app/settings/personalApiToken');
     }
+    if (!res.ok) throw new Error(`Token exchange failed (${res.status})`); // body omitted: it may echo credentials
+    // The endpoint returns the bearer token as the response body.
+    if (body.startsWith('{')) {
+      const json = parseJson(body, 'Token exchange');
+      this.token = json.access_token || json.accessToken;
+    } else {
+      this.token = body;
+    }
+    if (!this.token) throw new Error('Token exchange returned no token');
   }
 
   async get(path, params, { retried = false } = {}) {
     if (!this.token) await this.exchange();
     const url = new URL(this.cfg.baseUrl + path);
     for (const [k, v] of Object.entries(params || {})) url.searchParams.set(k, v);
-    const res = await fetch(url, {
+    const res = await garminFetch(url, {
       headers: { Accept: 'application/json', Authorization: `Bearer ${this.token}` },
-      redirect: 'error', // never let a redirect carry the token off the checked host
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
+    }, `Garmin ${path}`);
     if (res.status === 401 && !retried) {
       this.token = null; // revoked or expired early: mint a new token once
       return this.get(path, params, { retried: true });

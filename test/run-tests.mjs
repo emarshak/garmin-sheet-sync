@@ -14,6 +14,7 @@ const API_KEY = 'TESTAPIKEY000';
 
 let mode = 'normal';
 let tokenFailures = 0; // the token endpoint answers 504 this many times before succeeding
+let hrvFailures = 0;   // likewise for the HRV endpoint
 let hits = { hrv: 0, sleep: 0, dailies: 0, form: 0, token: 0 };
 let otherHostGotAuth = null;
 
@@ -48,6 +49,7 @@ const garmin = await listen((req, res) => {
   let m;
   if ((m = u.pathname.match(/hrv\/daily\/([\d-]+)\/([\d-]+)/))) {
     hits.hrv++;
+    if (hrvFailures > 0) { hrvFailures--; res.writeHead(503); return res.end('unavailable'); }
     return res.end(JSON.stringify({ hrvSummaries: ymdRange(m[1], m[2]).map((d) => ({ calendarDate: d, lastNightAvg: 41, weeklyAvg: 43, status: 'BALANCED' })) }));
   }
   if (u.pathname.includes('dailySleepSummariesByDate')) {
@@ -94,7 +96,9 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   const vals = Object.values(s.sent);
   check('first sync succeeds', r.code === 0 && /Synced: 3 submitted/.test(r.out), r.out);
   check('state entries are HMAC (h1:)', vals.length === 3 && vals.every((v) => /^h1:[0-9a-f]{32}$/.test(v)), JSON.stringify(s));
-  check('state holds no health values', !/41|9000|27000|BALANCED/.test(JSON.stringify(s)));
+  // Blank out the hashes first: random hex can contain "41" or "9000" by chance.
+  const stripped = JSON.stringify(s).replace(/h1:[0-9a-f]{32}/g, 'h1:HASH');
+  check('state holds no health values', !/41|9000|27000|BALANCED/.test(stripped), stripped);
   check('CI output has no token or values', !r.out.includes(SECRET_TOKEN) && !/BALANCED|9000/.test(r.out), r.out);
   const r2 = await exec([], { dir });
   check('second sync resends no already-sent day (only the one new overlap day)', /Synced: 1 submitted, 3 unchanged/.test(r2.out) && hits.form === 1, r2.out);
@@ -178,7 +182,7 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   check('--dump still refused under CI', r.code === 1 && /Actions logs/.test(r.out), r.out);
 }
 
-// 8. A brief 5xx from the token endpoint is retried; a lasting one fails without leaking anything.
+// 8. A brief 5xx from Garmin (token or data endpoint) is retried; a lasting one fails without leaking anything.
 {
   tokenFailures = 2;
   const r = await exec([], { dir: fresh() });
@@ -187,6 +191,14 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   const r2 = await exec([], { dir: fresh() });
   check('token 504 persists: fails after 3 attempts, no body or key in output', r2.code === 1 && hits.token === 3 && /Token exchange failed \(504\)/.test(r2.out) && !/gateway timeout/.test(r2.out) && !r2.out.includes(API_KEY), r2.out);
   tokenFailures = 0;
+
+  hrvFailures = 2;
+  const r3 = await exec([], { dir: fresh() });
+  check('data 503 twice, then OK: sync succeeds after retries', r3.code === 0 && hits.hrv === 3 && /Synced: 3 submitted/.test(r3.out) && /returned 503; retrying/.test(r3.out), r3.out);
+  hrvFailures = 5;
+  const r4 = await exec([], { dir: fresh() });
+  check('data 503 persists: fails after 3 attempts, no body in output', r4.code === 1 && hits.hrv === 3 && /503 on \/hrv-service/.test(r4.out) && !/unavailable/.test(r4.out), r4.out);
+  hrvFailures = 0;
 }
 
 console.log(failed ? `\n${failed} FAILED` : '\nAll passed');
