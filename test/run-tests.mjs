@@ -72,7 +72,7 @@ const PREFILL = `http://127.0.0.1:${fPort}/forms/d/e/TESTFORM/viewform?usp=pp_ur
 function exec(args, { dir, ci = true, env: extra = {} } = {}) {
   hits = { hrv: 0, sleep: 0, dailies: 0, form: 0, token: 0 };
   otherHostGotAuth = null;
-  const base = { GARMIN_RETRY_DELAY_SCALE: '0.001', PATH: process.env.PATH, HOME: dir, TZ: 'America/New_York', GARMIN_SHEET_SYNC_DIR: dir, GARMIN_BASE_URL: `http://127.0.0.1:${gPort}` };
+  const base = { GARMIN_RETRY_DELAY_MS: '1', PATH: process.env.PATH, HOME: dir, TZ: 'America/New_York', GARMIN_SHEET_SYNC_DIR: dir, GARMIN_BASE_URL: `http://127.0.0.1:${gPort}` };
   const env = ci ? { ...base, GITHUB_ACTIONS: 'true', GARMIN_API_KEY: API_KEY, PREFILL_URL: PREFILL, FIRST_RUN_DAYS: '3', ...extra } : { ...base, ...extra };
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [SCRIPT, ...args], { env });
@@ -206,6 +206,18 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   await new Promise((r) => closed.close(r));
   const r5 = await exec([], { dir: fresh(), env: { GARMIN_BASE_URL: `http://127.0.0.1:${closedPort}` } });
   check('connection refused: retried twice, then fails', r5.code === 1 && (r5.out.match(/network error; retrying/g) || []).length === 2 && !r5.out.includes(API_KEY), r5.out);
+}
+
+// 9. GARMIN_RETRY_DELAY_MS must be a whole number: anything else fails before any request.
+{
+  for (const bad of ['abc', '1.5', '-1', '5ms', '1e3', ' 0x10 ']) {
+    const r = await exec([], { dir: fresh(), env: { GARMIN_RETRY_DELAY_MS: bad } });
+    check(`GARMIN_RETRY_DELAY_MS=${JSON.stringify(bad)} rejected before any request`, r.code === 1 && /GARMIN_RETRY_DELAY_MS must be a whole number/.test(r.out) && hits.token === 0, r.out);
+  }
+  for (const ok of ['0', '', ' 2 ']) {
+    const r = await exec([], { dir: fresh(), env: { GARMIN_RETRY_DELAY_MS: ok } });
+    check(`GARMIN_RETRY_DELAY_MS=${JSON.stringify(ok)} accepted`, r.code === 0 && /Synced: 3 submitted/.test(r.out), r.out);
+  }
 }
 
 console.log(failed ? `\n${failed} FAILED` : '\nAll passed');

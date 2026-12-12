@@ -39,6 +39,12 @@ const TIMEOUT_MS = 30_000;
 // (and network drops) before giving up; a wrong key (401/403) or a redirect fails at once.
 const MAX_ATTEMPTS = 3;
 const RETRY_DELAYS_MS = [5_000, 15_000]; // wait before attempt 2, before attempt 3
+// GARMIN_RETRY_DELAY_MS replaces every wait (tests set it low). It only changes timing, never where
+// requests go, and loadConfig rejects a value that isn't a whole number.
+const retryDelays = () => {
+  const ms = envInt('GARMIN_RETRY_DELAY_MS');
+  return ms === undefined ? RETRY_DELAYS_MS : RETRY_DELAYS_MS.map(() => ms);
+};
 const RETRYABLE_NET_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET']);
 const isTransientNetError = (e) => e?.name === 'TimeoutError' || RETRYABLE_NET_CODES.has(e?.cause?.code);
 
@@ -121,6 +127,19 @@ function parseJson(text, what) {
   try { return JSON.parse(text); } catch { throw new Error(`${what} returned invalid JSON`); }
 }
 
+// Reads a whole-number env var. Unset or empty means "use the default" (undefined); anything else
+// that isn't a non-negative integer throws, rather than silently falling back the way Number() || x does.
+// The message names the variable but not its value, since CI output must stay generic.
+function envInt(name) {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const n = Number(raw.trim());
+  if (!/^\d+$/.test(raw.trim()) || !Number.isSafeInteger(n)) {
+    throw new Error(`${name} must be a whole number (0 or more).`);
+  }
+  return n;
+}
+
 function readJson(path, fallback) {
   try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; }
 }
@@ -164,6 +183,7 @@ function loadConfig() {
     prefillUrl: process.env.PREFILL_URL || file.prefillUrl,
     baseUrl: checkGarminUrl(process.env.GARMIN_BASE_URL || DEFAULTS.baseUrl),
     firstRunDays: Number(process.env.FIRST_RUN_DAYS) || file.firstRunDays || DEFAULTS.firstRunDays,
+    retryDelaysMs: retryDelays(),
   };
   const missing = [];
   if (!cfg.apiKey) missing.push('apiKey');
@@ -184,9 +204,7 @@ function loadConfig() {
 //   - a response below 500 (success, or a 4xx the caller handles): returned
 //   - a network error that isn't transient (e.g. a refused redirect): thrown
 //   - the last attempt: its 5xx response is returned, or its network error thrown
-async function garminFetch(url, options, label) {
-  // Tests shorten the waits through env; it only changes timing, never where requests go.
-  const scale = Number(process.env.GARMIN_RETRY_DELAY_SCALE) || 1;
+async function garminFetch(url, options, label, retryDelaysMs) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let res = null;
     let networkError = null;
@@ -206,10 +224,10 @@ async function garminFetch(url, options, label) {
     }
 
     if (res) await res.body?.cancel();
-    const wait = RETRY_DELAYS_MS[attempt - 1];
+    const wait = retryDelaysMs[attempt - 1];
     const why = networkError ? 'network error' : `returned ${res.status}`;
     log(`${label} ${why}; retrying in ${wait / 1000}s (attempt ${attempt + 1} of ${MAX_ATTEMPTS}).`);
-    await pause(wait * scale);
+    await pause(wait);
   }
   throw new Error('unreachable: every attempt returns, throws or retries');
 }
@@ -224,7 +242,7 @@ class Garmin {
     const res = await garminFetch(this.cfg.baseUrl + TOKEN_PATH, {
       method: 'POST',
       headers: { Accept: '*/*', Authorization: `ApiKey ${this.cfg.apiKey}` },
-    }, 'Garmin token exchange');
+    }, 'Garmin token exchange', this.cfg.retryDelaysMs);
     const body = (await res.text()).trim();
     if (res.status === 401 || res.status === 403) {
       throw new Error('Garmin rejected the API key: it is wrong, revoked or expired. Create a new one at https://connect.garmin.com/app/settings/personalApiToken');
@@ -246,7 +264,7 @@ class Garmin {
     for (const [k, v] of Object.entries(params || {})) url.searchParams.set(k, v);
     const res = await garminFetch(url, {
       headers: { Accept: 'application/json', Authorization: `Bearer ${this.token}` },
-    }, `Garmin ${path}`);
+    }, `Garmin ${path}`, this.cfg.retryDelaysMs);
     if (res.status === 401 && !retried) {
       this.token = null; // revoked or expired early: mint a new token once
       return this.get(path, params, { retried: true });
