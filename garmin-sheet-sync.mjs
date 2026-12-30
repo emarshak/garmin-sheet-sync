@@ -35,10 +35,12 @@ const DEFAULTS = {
 const TOKEN_PATH = '/personalapitoken-service/personal-api/personal-api-key/token';
 const TIMEOUT_MS = 30_000;
 
-// Garmin's endpoints occasionally time out or return a 5xx for a few seconds. Retry those
-// (and network drops) before giving up; a wrong key (401/403) or a redirect fails at once.
-const MAX_ATTEMPTS = 3;
-const RETRY_DELAYS_MS = [5_000, 15_000]; // wait before attempt 2, before attempt 3
+// Garmin's endpoints occasionally time out, return a 5xx or rate-limit (429) for a minute or so.
+// Retry those (and network drops) before giving up; a wrong key (401/403) or a redirect fails at once.
+const RETRY_DELAYS_MS = [10_000, 30_000, 90_000]; // wait before attempts 2, 3 and 4
+const MAX_ATTEMPTS = RETRY_DELAYS_MS.length + 1;
+// If a 429 asks (via Retry-After) for a longer wait than this, stop and leave it to the next run.
+const MAX_RETRY_AFTER_MS = 120_000;
 // GARMIN_RETRY_DELAY_MS replaces every wait (tests set it low). It only changes timing, never where
 // requests go, and loadConfig rejects a value that isn't a whole number.
 const retryDelays = () => {
@@ -199,11 +201,18 @@ function loadConfig() {
 // ---------------------------------------------------------------------------
 // Garmin Personal API
 // ---------------------------------------------------------------------------
-// Calls Garmin, retrying 5xx responses, timeouts and connection drops. Logs only the label, status
-// and attempt count. Makes at most MAX_ATTEMPTS attempts and stops at the first of:
-//   - a response below 500 (success, or a 4xx the caller handles): returned
+// Wait requested by a Retry-After header in whole seconds; 0 if it's absent or in another form.
+const retryAfterMs = (res) => {
+  const v = (res.headers.get('retry-after') || '').trim();
+  return /^\d+$/.test(v) ? Number(v) * 1000 : 0;
+};
+
+// Calls Garmin, retrying 429s, 5xx responses, timeouts and connection drops. Logs only the label,
+// status, wait and attempt count. Makes at most MAX_ATTEMPTS attempts and stops at the first of:
+//   - any other response (success, or a 4xx the caller handles): returned
+//   - a 429 whose Retry-After is longer than MAX_RETRY_AFTER_MS: returned
 //   - a network error that isn't transient (e.g. a refused redirect): thrown
-//   - the last attempt: its 5xx response is returned, or its network error thrown
+//   - the last attempt: its 429 or 5xx response is returned, or its network error thrown
 async function garminFetch(url, options, label, retryDelaysMs) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let res = null;
@@ -216,15 +225,17 @@ async function garminFetch(url, options, label, retryDelaysMs) {
       networkError = e;
     }
 
-    const shouldRetry = networkError !== null || res.status >= 500;
+    const shouldRetry = networkError !== null || res.status === 429 || res.status >= 500;
     if (!shouldRetry) return res;
     if (attempt === MAX_ATTEMPTS) {
       if (networkError) throw networkError;
       return res;
     }
 
+    const retryAfter = res?.status === 429 ? retryAfterMs(res) : 0;
+    if (retryAfter > MAX_RETRY_AFTER_MS) return res;
     if (res) await res.body?.cancel();
-    const wait = retryDelaysMs[attempt - 1];
+    const wait = Math.max(retryDelaysMs[attempt - 1], retryAfter);
     const why = networkError ? 'network error' : `returned ${res.status}`;
     log(`${label} ${why}; retrying in ${wait / 1000}s (attempt ${attempt + 1} of ${MAX_ATTEMPTS}).`);
     await pause(wait);

@@ -13,8 +13,11 @@ const SECRET_TOKEN = 'SECRETTOKENZZZ999';
 const API_KEY = 'TESTAPIKEY000';
 
 let mode = 'normal';
-let tokenFailures = 0; // the token endpoint answers 504 this many times before succeeding
+let tokenFailures = 0; // the token endpoint answers tokenFailStatus this many times before succeeding
+let tokenFailStatus = 504;
+let retryAfter = null; // Retry-After header sent with those failures, if set
 let hrvFailures = 0;   // likewise for the HRV endpoint
+let hrvFailStatus = 503;
 let hits = { hrv: 0, sleep: 0, dailies: 0, form: 0, token: 0 };
 let otherHostGotAuth = null;
 
@@ -38,7 +41,7 @@ const garmin = await listen((req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname.endsWith('/token')) {
     hits.token++;
-    if (tokenFailures > 0) { tokenFailures--; res.writeHead(504); return res.end('gateway timeout'); }
+    if (tokenFailures > 0) { tokenFailures--; res.writeHead(tokenFailStatus, retryAfter === null ? {} : { 'Retry-After': retryAfter }); return res.end('gateway timeout'); }
     if (mode === 'badTokenJson') return res.end(`{"x":1,"access_token":${SECRET_TOKEN}}`);
     if (mode === 'redirectToken') { res.writeHead(307, { Location: `http://127.0.0.1:${otherPort}/steal` }); return res.end(); }
     return res.end(SECRET_TOKEN);
@@ -49,7 +52,7 @@ const garmin = await listen((req, res) => {
   let m;
   if ((m = u.pathname.match(/hrv\/daily\/([\d-]+)\/([\d-]+)/))) {
     hits.hrv++;
-    if (hrvFailures > 0) { hrvFailures--; res.writeHead(503); return res.end('unavailable'); }
+    if (hrvFailures > 0) { hrvFailures--; res.writeHead(hrvFailStatus); return res.end('unavailable'); }
     return res.end(JSON.stringify({ hrvSummaries: ymdRange(m[1], m[2]).map((d) => ({ calendarDate: d, lastNightAvg: 41, weeklyAvg: 43, status: 'BALANCED' })) }));
   }
   if (u.pathname.includes('dailySleepSummariesByDate')) {
@@ -182,14 +185,14 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   check('--dump still refused under CI', r.code === 1 && /Actions logs/.test(r.out), r.out);
 }
 
-// 8. A brief 5xx from Garmin (token or data endpoint) is retried; a lasting one fails without leaking anything.
+// 8. A brief 429 or 5xx from Garmin (token or data endpoint) is retried; a lasting one fails without leaking anything.
 {
   tokenFailures = 2;
   const r = await exec([], { dir: fresh() });
   check('token 504 twice, then OK: sync succeeds after retries', r.code === 0 && hits.token === 3 && /Synced: 3 submitted/.test(r.out) && /returned 504; retrying/.test(r.out), r.out);
   tokenFailures = 5;
   const r2 = await exec([], { dir: fresh() });
-  check('token 504 persists: fails after 3 attempts, no body or key in output', r2.code === 1 && hits.token === 3 && /Token exchange failed \(504\)/.test(r2.out) && !/gateway timeout/.test(r2.out) && !r2.out.includes(API_KEY), r2.out);
+  check('token 504 persists: fails after 4 attempts, no body or key in output', r2.code === 1 && hits.token === 4 && /Token exchange failed \(504\)/.test(r2.out) && !/gateway timeout/.test(r2.out) && !r2.out.includes(API_KEY), r2.out);
   tokenFailures = 0;
 
   hrvFailures = 2;
@@ -197,15 +200,48 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   check('data 503 twice, then OK: sync succeeds after retries', r3.code === 0 && hits.hrv === 3 && /Synced: 3 submitted/.test(r3.out) && /returned 503; retrying/.test(r3.out), r3.out);
   hrvFailures = 5;
   const r4 = await exec([], { dir: fresh() });
-  check('data 503 persists: fails after 3 attempts, no body in output', r4.code === 1 && hits.hrv === 3 && /503 on \/hrv-service/.test(r4.out) && !/unavailable/.test(r4.out), r4.out);
+  check('data 503 persists: fails after 4 attempts, no body in output', r4.code === 1 && hits.hrv === 4 && /503 on \/hrv-service/.test(r4.out) && !/unavailable/.test(r4.out), r4.out);
   hrvFailures = 0;
+
+  tokenFailStatus = 429;
+  tokenFailures = 2;
+  const r6 = await exec([], { dir: fresh() });
+  check('token 429 twice, then OK: sync succeeds after retries', r6.code === 0 && hits.token === 3 && /Synced: 3 submitted/.test(r6.out) && /returned 429; retrying/.test(r6.out), r6.out);
+  tokenFailures = 9;
+  const r7 = await exec([], { dir: fresh() });
+  check('token 429 persists: fails after 4 attempts, no body or key in output', r7.code === 1 && hits.token === 4 && /Token exchange failed \(429\)/.test(r7.out) && !/gateway timeout/.test(r7.out) && !r7.out.includes(API_KEY), r7.out);
+  tokenFailures = 1;
+  retryAfter = '1';
+  const r8 = await exec([], { dir: fresh() });
+  check('429 with a short Retry-After: waits that long, then succeeds', r8.code === 0 && hits.token === 2 && /returned 429; retrying in 1s/.test(r8.out), r8.out);
+  tokenFailures = 9;
+  retryAfter = '3600';
+  const r9 = await exec([], { dir: fresh() });
+  check('429 with a long Retry-After: fails without retrying', r9.code === 1 && hits.token === 1 && /Token exchange failed \(429\)/.test(r9.out), r9.out);
+  tokenFailures = 1;
+  retryAfter = 'soon';
+  const r10 = await exec([], { dir: fresh() });
+  check('429 with an unusable Retry-After: uses the normal wait and never logs it', r10.code === 0 && hits.token === 2 && !/soon/.test(r10.out), r10.out);
+  tokenFailures = 0;
+  retryAfter = null;
+  tokenFailStatus = 504;
+
+  hrvFailStatus = 429;
+  hrvFailures = 1;
+  const r11 = await exec([], { dir: fresh() });
+  check('data 429 once, then OK: sync succeeds after a retry', r11.code === 0 && hits.hrv === 2 && /Synced: 3 submitted/.test(r11.out), r11.out);
+  hrvFailures = 9;
+  const r12 = await exec([], { dir: fresh() });
+  check('data 429 persists: fails after 4 attempts with the rate-limit message', r12.code === 1 && hits.hrv === 4 && /Garmin rate limit hit \(429\)/.test(r12.out), r12.out);
+  hrvFailures = 0;
+  hrvFailStatus = 503;
 
   // Connection refused on every attempt: retried, then the network error is thrown.
   const closed = await listen(() => {});
   const closedPort = closed.address().port;
   await new Promise((r) => closed.close(r));
   const r5 = await exec([], { dir: fresh(), env: { GARMIN_BASE_URL: `http://127.0.0.1:${closedPort}` } });
-  check('connection refused: retried twice, then fails', r5.code === 1 && (r5.out.match(/network error; retrying/g) || []).length === 2 && !r5.out.includes(API_KEY), r5.out);
+  check('connection refused: retried three times, then fails', r5.code === 1 && (r5.out.match(/network error; retrying/g) || []).length === 3 && !r5.out.includes(API_KEY), r5.out);
 }
 
 // 9. GARMIN_RETRY_DELAY_MS must be a whole number: anything else fails before any request.

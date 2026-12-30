@@ -205,7 +205,7 @@ Google Forms can only append, so each date normally gets two rows: a morning row
 | `Form rejected …: the form requires sign-in` | Turn off email collection and "Limit to 1 response" |
 | `Form rejected …: the form is not published` | Publish the form and make sure it's accepting responses |
 | `Form rejected …: form not found` | Use the responder link (`/forms/d/e/.../viewform`), not the editor link |
-| `Garmin rate limit hit (429)` | Wait and run again, or raise `requestDelayMs` |
+| `Garmin rate limit hit (429)` or `Token exchange failed (429)` | The script already retried, or Garmin asked for a longer wait. Run again later, or raise `requestDelayMs` |
 | A column is always empty | Garmin's field name differs from what the script expects. Run `--dump` for a recent date and check the field names in the raw response |
 | The launchd job doesn't run | Check `~/Library/Logs/garmin-sheet-sync.log`, and that the node path in the plist matches `which node` |
 
