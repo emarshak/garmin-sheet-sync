@@ -67,7 +67,12 @@ const FIELDS = [
   'body_battery_high', 'body_battery_low', 'avg_stress', 'steps',
   'readiness_score', 'readiness_level',
   'overnight_hr',
+  'sleep_respiration', 'overnight_spo2',
 ];
+
+// Fields added after the state format settled. They only count toward a day's fingerprint when the
+// form has the question and Garmin has a value, so adding one doesn't resend days that lack it.
+const ADDED_FIELDS = ['sleep_respiration', 'overnight_spo2'];
 
 // Whole-day totals that are still changing until the day ends.
 const DAY_FIELDS = ['resting_hr', 'min_hr', 'max_hr', 'body_battery_high', 'body_battery_low', 'avg_stress', 'steps'];
@@ -113,6 +118,8 @@ function pick(obj, ...keys) {
   return '';
 }
 const hours = (sec) => (sec === '' || sec == null ? '' : Math.round((sec / 3600) * 100) / 100);
+// One decimal place; Garmin uses zero or negative numbers for "no reading".
+const tenths = (n) => (typeof n === 'number' && n > 0 ? Math.round(n * 10) / 10 : '');
 // Garmin wraps lists differently per endpoint; find the array of day records.
 function rowsOf(data, ...keys) {
   if (Array.isArray(data)) return data;
@@ -328,6 +335,8 @@ async function pullSleep(g, from, to, rows) {
       r.deep_hours = hours(pick(v, 'deepSleepSeconds', 'deepSleepDurationInSeconds', 'deepTime'));
       r.rem_hours = hours(pick(v, 'remSleepSeconds', 'remSleepInSeconds', 'remTime'));
       r.overnight_hr = overnightHr(s, v);
+      r.sleep_respiration = tenths(pick(v, 'averageRespirationValue'));
+      r.overnight_spo2 = tenths(pick(v, 'averageSpO2Value'));
     }
   }
 }
@@ -427,7 +436,8 @@ async function submitRow(form, r) {
 // secret (anyone with it can add rows) and stays the same when the pre-filled link is regenerated.
 // Older state files stored a plain SHA-256 or the raw joined values. Those still count as a match,
 // so upgrading resends nothing, and each matching day is rewritten in the new format.
-const rawFingerprint = (r) => FIELDS.map((f) => r[f] ?? '').join('|');
+const rawFingerprint = (r) => FIELDS.filter((f) => !ADDED_FIELDS.includes(f)).map((f) => r[f] ?? '').join('|')
+  + ADDED_FIELDS.filter((f) => r[f] !== undefined && r[f] !== null && r[f] !== '').map((f) => `|${f}=${r[f]}`).join('');
 const legacyFingerprint = (r) => createHash('sha256').update(rawFingerprint(r)).digest('hex').slice(0, 16);
 const fingerprint = (key, r) => 'h1:' + createHmac('sha256', key).update(rawFingerprint(r)).digest('hex').slice(0, 32);
 const matchesLegacy = (sent, r) => sent[r.date] === legacyFingerprint(r) || sent[r.date] === rawFingerprint(r);
@@ -491,6 +501,8 @@ async function sync(cfg, { backfillDays, dryRun }) {
     log(`Dry run: ${rows.length} days, nothing submitted.`);
     return;
   }
+  // Leave out added fields the form doesn't have yet, so those days are sent again once it does.
+  for (const r of rows) for (const f of ADDED_FIELDS) if (!form.map[f]) delete r[f];
   const key = form.action;
   // Days sent under an older state format: already in the Sheet, so just rewrite their record.
   let upgraded = 0;
