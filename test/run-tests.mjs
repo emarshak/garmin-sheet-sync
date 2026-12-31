@@ -18,6 +18,9 @@ let tokenFailStatus = 504;
 let retryAfter = null; // Retry-After header sent with those failures, if set
 let hrvFailures = 0;   // likewise for the HRV endpoint
 let hrvFailStatus = 503;
+let respiration = null; // averageRespirationValue in sleep responses, if set
+let spo2 = null;        // likewise averageSpO2Value
+let formBodies = [];
 let hits = { hrv: 0, sleep: 0, dailies: 0, form: 0, token: 0 };
 let otherHostGotAuth = null;
 
@@ -57,7 +60,7 @@ const garmin = await listen((req, res) => {
   }
   if (u.pathname.includes('dailySleepSummariesByDate')) {
     hits.sleep++;
-    return res.end(JSON.stringify({ dailySleepSummaries: ymdRange(u.searchParams.get('startDate'), u.searchParams.get('endDate')).map((d) => ({ calendarDate: d, sleepTimeSeconds: 27000 })) }));
+    return res.end(JSON.stringify({ dailySleepSummaries: ymdRange(u.searchParams.get('startDate'), u.searchParams.get('endDate')).map((d) => ({ calendarDate: d, sleepTimeSeconds: 27000, ...(respiration === null ? {} : { averageRespirationValue: respiration }), ...(spo2 === null ? {} : { averageSpO2Value: spo2 }) })) }));
   }
   if (u.pathname.includes('v2/dailysummaries')) {
     hits.dailies++;
@@ -67,7 +70,7 @@ const garmin = await listen((req, res) => {
 });
 const gPort = garmin.address().port;
 
-const form = await listen((req, res) => { hits.form++; req.resume(); req.on('end', () => res.end('<div>Your response has been recorded.</div>')); });
+const form = await listen((req, res) => { hits.form++; let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { formBodies.push(new URLSearchParams(b)); res.end('<div>Your response has been recorded.</div>'); }); });
 const fPort = form.address().port;
 const PREFILL = `http://127.0.0.1:${fPort}/forms/d/e/TESTFORM/viewform?usp=pp_url&entry.1=date&entry.2=hrv_last_night&entry.3=hrv_weekly_avg&entry.4=hrv_status&entry.5=sleep_hours&entry.6=resting_hr&entry.7=steps`;
 
@@ -75,6 +78,7 @@ const PREFILL = `http://127.0.0.1:${fPort}/forms/d/e/TESTFORM/viewform?usp=pp_ur
 function exec(args, { dir, ci = true, env: extra = {} } = {}) {
   hits = { hrv: 0, sleep: 0, dailies: 0, form: 0, token: 0 };
   otherHostGotAuth = null;
+  formBodies = [];
   const base = { GARMIN_RETRY_DELAY_MS: '1', PATH: process.env.PATH, HOME: dir, TZ: 'America/New_York', GARMIN_SHEET_SYNC_DIR: dir, GARMIN_BASE_URL: `http://127.0.0.1:${gPort}` };
   const env = ci ? { ...base, GITHUB_ACTIONS: 'true', GARMIN_API_KEY: API_KEY, PREFILL_URL: PREFILL, FIRST_RUN_DAYS: '3', ...extra } : { ...base, ...extra };
   return new Promise((resolve) => {
@@ -254,6 +258,34 @@ const state = (dir) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
     const r = await exec([], { dir: fresh(), env: { GARMIN_RETRY_DELAY_MS: ok } });
     check(`GARMIN_RETRY_DELAY_MS=${JSON.stringify(ok)} accepted`, r.code === 0 && /Synced: 3 submitted/.test(r.out), r.out);
   }
+}
+
+// 10. Sleep respiration: nothing is resent until the form has the question; then each day goes once.
+{
+  const dir = fresh();
+  const withField = { PREFILL_URL: `${PREFILL}&entry.8=sleep_respiration` };
+  await exec([], { dir }); // state as written before the field existed
+  await exec([], { dir }); // settle the overlap window
+  respiration = 14.46;
+  const r = await exec([], { dir });
+  check('respiration from Garmin but not in the form: nothing resent', r.code === 0 && hits.form === 0 && /Not in the form, will be skipped:.*sleep_respiration/.test(r.out), r.out);
+  const r2 = await exec([], { dir, env: withField });
+  check('question added: days in the window are sent with a rounded value', r2.code === 0 && hits.form === 4 && formBodies.every((b) => b.get('entry.8') === '14.5'), r2.out);
+  check('respiration value never appears in CI output', !/14\.[45]/.test(r2.out.replace(/\d\d:\d\d:\d\d/g, '')), r2.out);
+  const r3 = await exec([], { dir, env: withField });
+  check('nothing resent after that', r3.code === 0 && hits.form === 0, r3.out);
+  respiration = -1;
+  const r4 = await exec([], { dir: fresh(), env: withField });
+  check('a "no reading" value is left blank', r4.code === 0 && formBodies.length === 3 && formBodies.every((b) => !b.has('entry.8')), r4.out);
+  respiration = 14.46;
+
+  spo2 = 95;
+  const r5 = await exec([], { dir, env: withField });
+  check('oxygen from Garmin but not in the form: nothing resent', r5.code === 0 && hits.form === 0, r5.out);
+  const r6 = await exec([], { dir: fresh(), env: { PREFILL_URL: `${withField.PREFILL_URL}&entry.9=overnight_spo2` } });
+  check('oxygen is sent once the form has the question', r6.code === 0 && formBodies.length === 3 && formBodies.every((b) => b.get('entry.9') === '95'), r6.out);
+  respiration = null;
+  spo2 = null;
 }
 
 console.log(failed ? `\n${failed} FAILED` : '\nAll passed');

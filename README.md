@@ -20,7 +20,7 @@ Garmin files last night's sleep, HRV and overnight heart rate under **today's** 
 |---|---|---|
 | `date` | — | `YYYY-MM-DD` |
 | `hrv_last_night`, `hrv_5min_high`, `hrv_weekly_avg`, `hrv_status`, `hrv_baseline_low`, `hrv_baseline_high` | `/hrv-service/hrv/daily/{start}/{end}` | Overnight HRV in ms |
-| `sleep_score`, `sleep_hours`, `deep_hours`, `rem_hours`, `overnight_hr` | `/sleep-service/sleep/dailySleepSummariesByDate` | Durations in hours; `overnight_hr` is average heart rate while asleep, in bpm |
+| `sleep_score`, `sleep_hours`, `deep_hours`, `rem_hours`, `overnight_hr`, `sleep_respiration`, `overnight_spo2` | `/sleep-service/sleep/dailySleepSummariesByDate` | Durations in hours; `overnight_hr` is average heart rate while asleep, in bpm; `sleep_respiration` is average breaths per minute while asleep; `overnight_spo2` is average blood oxygen while asleep, in percent (blank unless the watch tracks it during sleep) |
 | `resting_hr`, `min_hr`, `max_hr`, `body_battery_high`, `body_battery_low`, `avg_stress`, `steps` | `/usersummary-service/v2/dailysummaries` | Falls back to `/usersummary-service/usersummary/daily` one day at a time |
 | `readiness_score`, `readiness_level` | — | Left blank: the Personal API doesn't provide training readiness |
 
@@ -40,9 +40,9 @@ Garmin emails you about a week before a key expires. When that happens, create a
 
 ### 2. Create the Google Form
 
-If you already have the form from the userscript version, just add one more Short answer question at the end titled `overnight_hr`, then redo step 3 to get a new pre-filled link. The script warns about, and skips, any field your form doesn't have.
+If you already have the form from the userscript version, just add Short answer questions at the end for any titles you're missing (`overnight_hr`, `sleep_respiration`, `overnight_spo2`), then see [Adding a field later](#adding-a-field-later). The script warns about, and skips, any field your form doesn't have.
 
-1. At [forms.google.com](https://forms.google.com), create a form with 21 **Short answer** questions, none required. Title each one exactly as follows, in this order:
+1. At [forms.google.com](https://forms.google.com), create a form with 23 **Short answer** questions, none required. Title each one exactly as follows, in this order:
 
    ```
    date
@@ -66,7 +66,11 @@ If you already have the form from the userscript version, just add one more Shor
    readiness_score
    readiness_level
    overnight_hr
+   sleep_respiration
+   overnight_spo2
    ```
+
+   Garmin's Personal API doesn't provide overnight skin temperature, so there's no column for it.
 
    This version doesn't fill the two `readiness_` questions. Keep them if you have older rows from the userscript; otherwise you can leave them out.
 
@@ -96,6 +100,16 @@ copy(u.toString()); console.log(u.toString());
 
 If Chrome blocks pasting into the console, type `allow pasting` first.
 </details>
+
+### Adding a field later
+
+Use this when a new version adds a column and your sync is already running. Merge or pull the new version first; it skips fields your form doesn't have yet.
+
+1. In your form, add a **Short answer** question at the end with the field's exact name as its title, not required.
+2. Get a new pre-filled link as in step 3, typing **every** question's own title as its answer, old questions included. The form's address stays the same.
+3. Put the link in the `PREFILL_URL` repository secret (**Settings → Secrets and variables → Actions**), or in `config.json` if you run it locally. Anyone with this link can add rows, so don't share it.
+4. The form adds a column to the end of its linked sheet. If you build other tabs from that sheet, extend their formulas to include it.
+5. To fill in past days, use **Actions → Sync Garmin to Google Sheet → Run workflow** with a number of days such as `60`, or run `--backfill 60` locally. Only days that gain a value are sent again.
 
 ### 4. Configure
 
